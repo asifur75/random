@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tinyasr.workspace = true
+flate2.workspace = true
+sha2.workspace = true
 anyhow.workspace = true
 buadive-core.workspace = true
 cpal.workspace = true
