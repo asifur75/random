@@ -1,3 +1,7 @@
+> **Custom Windows build** · [Download installer or portable EXE](https://github.com/asifur75/random/releases/latest) · [Bengali setup and controls](WINDOWS-CUSTOM.md)
+>
+> This repository builds a customized edition of BUA Dive. The original project documentation follows.
+
 <div align="center">
 
 <img src="assets/cursor.png" width="60" alt="">

@@ -156,10 +156,35 @@ impl SileroVad {
 /// available, and falls back to `SimpleVad` otherwise.
 pub enum VadEngine {
     Silero(SileroVad),
+    Native {
+        model: Box<tinyasr::Vad>,
+        state: tinyasr::VadState,
+        limit: usize,
+        quiet: Option<usize>,
+    },
     Fallback(SimpleVad),
 }
 
 impl VadEngine {
+    pub fn for_voice(cfg: &buadive_core::VoiceConfig) -> Self {
+        let silence = cfg.vad_silence_ms.clamp(380, 1100);
+        if buadive_core::SpeechModel::from_path(&cfg.stt_model_path) == buadive_core::SpeechModel::TinyAsrBengali {
+            // Same Silero weights as the decoder. The outer gate also controls
+            // pre-roll, speaker verification and the app's silence threshold.
+            if let Ok(bytes) = crate::recognizer::silero_bytes(Path::new(&cfg.stt_model_path))
+                && let Ok(model) = tinyasr::Vad::from_onnx(&bytes)
+            {
+                return Self::Native {
+                    model: Box::new(model),
+                    state: tinyasr::VadState::new(),
+                    limit: (silence / 32).max(12) as usize,
+                    quiet: None,
+                };
+            }
+        }
+        Self::load_or_fallback(Path::new(&cfg.vad_model_path), silence, 32)
+    }
+
     pub fn load_or_fallback(vad_model_path: &Path, silence_ms: u64, frame_ms: u64) -> Self {
         match SileroVad::load(vad_model_path, silence_ms, frame_ms) {
             Ok(s) => {
@@ -175,13 +200,17 @@ impl VadEngine {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Silero(_) => "Silero Neural VAD",
+            Self::Silero(_) | Self::Native { .. } => "Silero Neural VAD",
             Self::Fallback(_) => "Adaptive RMS VAD",
         }
     }
 
     pub fn reset(&mut self) {
         match self {
+            Self::Native { state, quiet, .. } => {
+                *state = tinyasr::VadState::new();
+                *quiet = None;
+            }
             Self::Silero(s) => s.reset(),
             Self::Fallback(f) => f.reset(),
         }
@@ -189,6 +218,7 @@ impl VadEngine {
 
     pub fn reset_utterance(&mut self) {
         match self {
+            Self::Native { quiet, .. } => *quiet = None,
             Self::Silero(s) => s.reset_utterance(),
             Self::Fallback(f) => f.reset_utterance(),
         }
@@ -196,6 +226,7 @@ impl VadEngine {
 
     pub fn silence_limit_frames(&self) -> usize {
         match self {
+            Self::Native { limit, .. } => *limit,
             Self::Silero(s) => s.silence_limit_frames(),
             Self::Fallback(f) => f.silence_limit_frames(),
         }
@@ -204,6 +235,20 @@ impl VadEngine {
     /// Returns `(is_voiced_now, rms, speech_prob, utterance_ended)`
     pub fn process(&mut self, frame: &[f32]) -> (bool, f32, f32, bool) {
         match self {
+            Self::Native { model, state, limit, quiet } => {
+                if frame.len() != 512 { return (false, 0., 0., false); }
+                let prob = model.chunk(state, frame);
+                let rms = (frame.iter().map(|x| x * x).sum::<f32>() / 512.).sqrt();
+                let voiced = prob >= 0.53;
+                if voiced {
+                    *quiet = Some(0);
+                } else if let Some(frames) = quiet.as_mut() {
+                    *frames += 1;
+                }
+                let ended = quiet.is_some_and(|n| n >= *limit);
+                if ended { *quiet = None; }
+                (voiced, rms, prob, ended)
+            }
             Self::Silero(s) => match s.process(frame) {
                 Ok(v) => v,
                 Err(e) => {

@@ -30,7 +30,7 @@ use buadive_core::{
 use buadive_cursor::{AppCatalog, CursorAnimator};
 use buadive_providers::{probe_all_providers, ProviderEngine};
 use buadive_uia::{UiaEngine, UiaEventWatcher};
-use buadive_voice::{TranscribeEngine, VoiceEngine};
+use buadive_voice::{recognizer::Recognizer, VoiceEngine};
 use clap::{Parser, Subcommand};
 use parking_lot::RwLock;
 use std::path::Path;
@@ -981,16 +981,11 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
-    println!("Loading transcribe.cpp: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = TranscribeEngine::load_for_voice(&cfg.voice)?;
-    println!(
-        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
-        eng.model_label(),
-        eng.version(),
-        started.elapsed().as_millis()
-    );
+    let mut model = Recognizer::load_for_voice(&cfg.voice)?;
+    println!("Loaded {} in {}ms", model.label(), started.elapsed().as_millis());
+    let mut eng = model.stream();
 
     if let Some(path) = wav_path {
         let (samples_16k, orig_rate, channels) = load_pcm16_wav_resampled(&path)?;
@@ -1003,11 +998,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
             samples_16k.len() as f32 / 16000.0
         );
         let mut steerer = buadive_voice::IncrementalWordSteerer::new(cfg.voice.steer_word_stride);
-        let mut vad = buadive_voice::VadEngine::load_or_fallback(
-            Path::new(&cfg.voice.vad_model_path),
-            cfg.voice.vad_silence_ms,
-            32,
-        );
+        let mut vad = buadive_voice::VadEngine::for_voice(&cfg.voice);
         println!("VAD engine: {}", vad.label());
         let mut stream_started = false;
         let mut pre_speech: std::collections::VecDeque<Vec<f32>> = std::collections::VecDeque::new();
@@ -1087,7 +1078,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     eng.begin_stream()?;
     let silence = vec![0.0f32; 1600]; // 100ms @ 16kHz
     let t1 = std::time::Instant::now();
-    let partial = eng.feed(&silence)?;
+    let partial = eng.feed_voiced(&silence, false)?;
     let feed_ms = t1.elapsed().as_millis();
     let final_txt = eng.finalize()?;
     println!(

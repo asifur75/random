@@ -72,7 +72,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 "sw-bottom-notch",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.bottom_notch = !s.cfg_snapshot.bottom_notch;
-                    s.commit_config(true);
+                    s.reset_notch_position();
                     crate::notch::wake();
                 },
                 k,
@@ -89,6 +89,13 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             )))
+            .children(cfg!(windows).then(|| line()
+                .child(label_column().child(text(tr(lang, "Alt + drag to move · Ctrl+Shift+H to hide or show"))
+                    .font(ui_style(lang, 11.5, 400.).lh(15.)).color(text_dim()).wrap()))
+                .child(Button::new(tr(lang, "Reset Notch Position"))
+                    .variant(ButtonVariant::Neutral).control_size(ControlSize::Regular)
+                    .on_press(|s: &mut CompanionState| s.reset_notch_position())
+                    .build(k).key("reset-notch-position"))))
             .child(toggle_row(
                 tr(lang, "Hide notch"),
                 &i18n::hide_notch_subtitle(lang),
@@ -303,6 +310,20 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ),
     );
     let other = section_card(tr(lang, "Voice and memory"), col().w_full().gap(10.)
+            .children(cfg!(windows).then(|| line()
+                .child(text(tr(lang, "Mute / Unmute Mic"))
+                    .font(ui_style(lang, 13., 500.).lh(16.)).color(text_primary()))
+                .child(label_column().child(
+                    TextInput::new(&s.mute_hotkey_edit)
+                        .width(None)
+                        .on_edit(|s: &mut CompanionState| &mut s.mute_hotkey_edit)
+                        .on_submit(|s: &mut CompanionState, _| s.apply_mute_hotkey())
+                        .label(tr(lang, "Mute / Unmute Mic"))
+                        .build(k).key("mute-mic-shortcut")))
+                .child(Button::new(tr(lang, "Apply shortcut"))
+                    .variant(ButtonVariant::Neutral).control_size(ControlSize::Regular)
+                    .on_press(|s: &mut CompanionState| s.apply_mute_hotkey())
+                    .build(k).key("apply-mute-shortcut"))))
             .children(cfg!(any(windows, target_os = "macos")).then(|| toggle_row(
                 tr(lang, "Hold to talk"),
                 tr(lang, "Hold the microphone shortcut to speak. Release to finish without stopping the task."),

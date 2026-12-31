@@ -30,6 +30,8 @@ mod platform;
 pub use platform::attach;
 #[cfg(target_os = "linux")]
 pub use platform::control;
+#[cfg(windows)]
+pub use platform::rebind_mute;
 pub use platform::{rebind, registered, release_shortcut, wake};
 use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
 
@@ -311,7 +313,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         font_bold: inter(true),
         font_reg: inter(false),
         expanded: false,
-        motion: NotchMotion::new({ let cfg = shared.config.read(); cfg.floating_notch || cfg.bottom_notch }),
+        motion: NotchMotion::new({ let cfg = shared.config.read(); cfg.floating_notch || cfg.bottom_notch || (cfg!(windows) && cfg.notch_position.is_some()) }),
         press_origin: None,
         expanded_row: None,
         hovered_row: None,
@@ -561,7 +563,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
         return NotchHit::ToggleMode;
     }
     let live = live_status(st);
-    let listening = st.shared.voice.is_listening();
+    let listening = st.shared.voice.is_listening() && !st.shared.voice.manual_muted();
     let compact_out = is_compact_output_visible(
         &live.output_text,
         live.output_updated_at,
@@ -746,7 +748,7 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
         }
         NotchHit::ToggleMode => {
             let live = live_status(st);
-            let listening = st.shared.voice.is_listening();
+            let listening = st.shared.voice.is_listening() && !st.shared.voice.manual_muted();
             let has_out = is_compact_output_visible(
                 &live.output_text,
                 live.output_updated_at,
@@ -951,7 +953,7 @@ fn tick_notch_animation(hwnd: Window) {
             st.shared.harness.lens.clear();
             st.shared.hub.request_cancel();
         }
-        let listening = st.shared.voice.is_listening();
+        let listening = st.shared.voice.is_listening() && !st.shared.voice.manual_muted();
         let (active_provider, lang) = {
             let cfg = st.shared.config.read();
             (cfg.provider.clone(), cfg.ui_language)
@@ -1031,7 +1033,7 @@ fn tick_notch_animation(hwnd: Window) {
         let reduced = false;
         let lift_target = {
             let cfg = st.shared.config.read();
-            if cfg.floating_notch || cfg.bottom_notch { 1. } else { 0. }
+            if cfg.floating_notch || cfg.bottom_notch || (cfg!(windows) && cfg.notch_position.is_some()) { 1. } else { 0. }
         };
         let lift_settled = st.motion.lift.advance(lift_target, dt, reduced);
         let settled = st.motion.advance(st.expanded, compact, target_extra, dt, reduced);
@@ -1084,7 +1086,7 @@ fn flash_strength(since_start: f32, since_last: f32) -> f32 {
 
 fn notch_hidden(st: &NotchWindowState) -> bool {
     let cfg = st.shared.config.read();
-    cfg.hide_notch || (cfg.speech_only_notch && !(st.shared.voice.is_listening()
+    cfg.hide_notch || (cfg.speech_only_notch && !st.shared.voice.manual_muted() && !(st.shared.voice.is_listening()
         && (cfg.hotkeys.hold_to_talk || st.shared.voice.ui_state().last_voice_frame
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(900)))))
 }
@@ -1097,7 +1099,7 @@ fn render_and_present(hwnd: Window) {
     let hidden = notch_hidden(st);
     let (floating, bottom) = {
         let cfg = st.shared.config.read();
-        (cfg.floating_notch || cfg.bottom_notch, cfg.bottom_notch)
+        (cfg.floating_notch || cfg.bottom_notch || (cfg!(windows) && cfg.notch_position.is_some()), cfg.bottom_notch)
     };
     if hidden {
         st.press_origin = None;
@@ -1115,7 +1117,7 @@ fn render_and_present(hwnd: Window) {
     }
     let voice = st.shared.voice.ui_state();
     let live = live_status(st);
-    let listening = st.shared.voice.is_listening();
+    let listening = st.shared.voice.is_listening() && !st.shared.voice.manual_muted();
     let (active_provider, lang) = {
         let cfg = st.shared.config.read();
         (cfg.provider.clone(), cfg.ui_language)
@@ -1190,6 +1192,8 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
+        #[cfg(windows)]
+        let frame = platform::add_controls(frame, st);
         present(hwnd, &frame, st.scale, st.motion.lift.value, bottom);
     }
 }
@@ -1345,7 +1349,7 @@ fn arc_path(cx: f32, cy: f32, r: f32, start_rad: f32, sweep_rad: f32, segments: 
 
 fn draw_mic(frame: &mut Pixmap, x: f32, y: f32, scale: f32, alpha: u8, on: bool) {
     let mut paint = Paint::default();
-    let shade = if on { 222 } else { 155 };
+    let shade = if on { 222 } else { 210 };
     paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
     let tr = Transform::from_scale(scale, scale);
     if let Some(body) = rounded_rect(x - 2.3, y - 7., 4.6, 8.5, 2.3) {

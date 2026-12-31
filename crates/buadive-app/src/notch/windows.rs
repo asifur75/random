@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -29,9 +29,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+#[path = "controls_win.rs"]
+mod controls;
+pub(super) use controls::add_controls;
+
 pub(super) type Window = HWND;
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
+const HOTKEY_MUTE_ID: i32 = 0xBD04; // 0xBD05 is the alternate id for rebind.
+const HOTKEY_HIDE_ID: i32 = 0xBD06;
+const REBIND_MUTE: u32 = WM_APP + 21;
+static MUTE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 const HOTKEY_LENS_ID: i32 = 0xBD03;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
@@ -101,6 +109,9 @@ thread_local! {
 }
 
 fn pointer_display() -> buadive_cursor::MonitorBinding {
+    if let Some((x, y)) = controls::position() {
+        return buadive_cursor::MonitorBinding::from_physical_point(x, y);
+    }
     let (x, y) = if buadive_cursor::input::is_synthetic_pointer_active() {
         DISPLAY.get().map(|(left, top, _, _)| (left, top))
     } else {
@@ -112,7 +123,7 @@ fn pointer_display() -> buadive_cursor::MonitorBinding {
 fn update_display(st: &mut NotchWindowState, display: &buadive_cursor::MonitorBinding) -> bool {
     let bounds = display.monitor_rect;
     let width = (bounds.2 - bounds.0 - 32).max(1);
-    let scale = display.scale.clamp(1.0, 2.5).min(width as f32 / EXP_W as f32);
+    let scale = display.scale.clamp(1.0, 2.5).min(width as f32 / (EXP_W + controls::CONTROL_WIDTH) as f32);
     let moved = DISPLAY.replace(Some(bounds)) != Some(bounds);
     let resized = (st.scale - scale).abs() > 0.01;
     st.scale = scale;
@@ -131,6 +142,7 @@ fn sync_pointer_timer(hwnd: HWND) {
 }
 
 fn check_pointer(hwnd: HWND) {
+    if controls::position().is_some() { return; }
     if buadive_cursor::input::is_synthetic_pointer_active() {
         return;
     }
@@ -146,6 +158,9 @@ fn check_pointer(hwnd: HWND) {
 }
 
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
+    if let Some(st) = state_slot().lock().as_ref() {
+        controls::sync_position(st);
+    }
     let display = pointer_display();
     let (init_x, top) = panel_origin(display.monitor_rect, IDLE_W, 0);
 
@@ -202,6 +217,17 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             }
         }
 
+        let mute = shared.config.read().hotkeys.mute_mic.clone();
+        if let Ok((mods, vk)) = parse_hotkey(&mute)
+            && RegisterHotKey(hwnd, HOTKEY_MUTE_ID, mods | MOD_NOREPEAT, vk).is_ok()
+        {
+            MUTE_KEY.store(HOTKEY_MUTE_ID, Ordering::Release);
+        } else {
+            tracing::warn!("Mute shortcut {mute} unavailable. Change it in Controls.");
+        }
+        if RegisterHotKey(hwnd, HOTKEY_HIDE_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, b'H' as u32).is_err() {
+            tracing::warn!("Ctrl+Shift+H unavailable. Use the tray menu to show or hide the notch.");
+        }
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         sync_visibility(hwnd, { let cfg = shared.config.read(); cfg.hide_notch || cfg.speech_only_notch });
         add_tray_icon(hwnd);
@@ -240,6 +266,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 }
 
 fn add_tray_icon(hwnd: HWND) {
+    let muted = state_slot().lock().as_ref().is_some_and(|st| st.shared.voice.manual_muted());
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -249,7 +276,7 @@ fn add_tray_icon(hwnd: HWND) {
             uCallbackMessage: WM_TRAY_ICON,
             hIcon: LoadIconW(
                 GetModuleHandleW(None).unwrap_or_default(),
-                windows::core::PCWSTR(1usize as _),
+                windows::core::PCWSTR((if muted { 2usize } else { 1usize }) as _),
             )
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
             .unwrap_or_default(),
@@ -259,12 +286,16 @@ fn add_tray_icon(hwnd: HWND) {
             .lock()
             .as_ref()
             .map_or(UiLanguage::English, |st| st.shared.config.read().ui_language);
-        let tip = tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit");
+        let tip = tr(lang, if muted { "BUA Dive · Muted" } else {
+            "BUA Dive · Click to toggle the mic · Right-click to open or quit"
+        });
         let max_chars = nid.szTip.len().saturating_sub(1);
         for (dst, src) in nid.szTip.iter_mut().take(max_chars).zip(tip.encode_utf16()) {
             *dst = src;
         }
-        TRAY_READY.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Release);
+        let ok = (TRAY_READY.load(Ordering::Acquire) && Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool())
+            || Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        TRAY_READY.store(ok, Ordering::Release);
     }
 }
 
@@ -274,12 +305,41 @@ fn taskbar_created() -> u32 {
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum QuickAction {
+    App(TrayCommand),
+    Mute,
+    Visibility,
+}
+
+fn run_action(hwnd: HWND, action: QuickAction) {
+    let Some(shared) = state_slot().lock().as_ref().map(|s| s.shared.clone()) else { return };
+    match action {
+        QuickAction::App(command) => {
+            command.signal(&shared.open_companion, &shared.quit);
+            return;
+        }
+        QuickAction::Mute => {
+            shared.voice.toggle_manual_mute();
+            add_tray_icon(hwnd);
+        }
+        QuickAction::Visibility => {
+            let mut cfg = shared.config.write();
+            cfg.hide_notch = !cfg.hide_notch;
+            cfg.speech_only_notch = false;
+            if let Err(e) = cfg.save() { tracing::warn!("Saving notch visibility: {e}"); }
+        }
+    }
+    wake();
+    render_and_present(hwnd);
+}
+
 /// Shows the tray menu at the pointer and waits for a choice. Do not hold the state lock here:
 /// the menu runs its own message loop, which keeps delivering timers to the notch.
-fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
+fn pick_tray_command(hwnd: HWND) -> Option<QuickAction> {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            return Some(TrayCommand::Open);
+            return Some(QuickAction::App(TrayCommand::Open));
         };
         let lang = state_slot()
             .lock()
@@ -294,6 +354,16 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
             .chain(std::iter::once(0))
             .collect();
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), PCWSTR(open_w.as_ptr()));
+        let (muted, hidden) = state_slot().lock().as_ref()
+            .map(|st| (st.shared.voice.manual_muted(), st.shared.config.read().hide_notch))
+            .unwrap_or_default();
+        for (id, label) in [
+            (3, if muted { "Unmute Mic" } else { "Mute Mic" }),
+            (4, if hidden { "Show Notch" } else { "Hide Notch" }),
+        ] {
+            let label: Vec<u16> = tr(lang, label).encode_utf16().chain([0]).collect();
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), PCWSTR(quit_w.as_ptr()));
         let mut pt = POINT::default();
@@ -311,7 +381,11 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        TrayCommand::from_id(picked.0 as usize)
+        match picked.0 {
+            3 => Some(QuickAction::Mute),
+            4 => Some(QuickAction::Visibility),
+            id => TrayCommand::from_id(id as usize).map(QuickAction::App),
+        }
     }
 }
 
@@ -344,23 +418,28 @@ unsafe extern "system" fn notch_wnd_proc(
             if LENS_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
                 let _ = unsafe { UnregisterHotKey(hwnd, HOTKEY_LENS_ID) };
             }
+            unsafe {
+                let _ = UnregisterHotKey(hwnd, MUTE_KEY.swap(0, Ordering::AcqRel));
+                let _ = UnregisterHotKey(hwnd, HOTKEY_HIDE_ID);
+            }
             remove_tray_icon(hwnd);
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
-        REBIND => {
-            let previous = ACTIVE_KEY.load(Ordering::Acquire);
-            let new = if previous == HOTKEY_TOGGLE_ID {
-                HOTKEY_TOGGLE_ID + 1
+        REBIND | REBIND_MUTE => {
+            let (active, base) = if msg == REBIND_MUTE {
+                (&MUTE_KEY, HOTKEY_MUTE_ID)
             } else {
-                HOTKEY_TOGGLE_ID
+                (&ACTIVE_KEY, HOTKEY_TOGGLE_ID)
             };
+            let previous = active.load(Ordering::Acquire);
+            let new = if previous == base { base + 1 } else { base };
             let mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
             if unsafe { RegisterHotKey(hwnd, new, mods | MOD_NOREPEAT, lparam.0 as u32) }.is_err() {
                 return LRESULT(0);
             }
-            ACTIVE_KEY.store(new, Ordering::Release);
+            active.store(new, Ordering::Release);
             if previous != 0 {
                 let _ = unsafe { UnregisterHotKey(hwnd, previous) };
             }
@@ -389,6 +468,10 @@ unsafe extern "system" fn notch_wnd_proc(
                 } else {
                     toggle_mic(hwnd);
                 }
+            } else if id == HOTKEY_HIDE_ID {
+                run_action(hwnd, QuickAction::Visibility);
+            } else if id == MUTE_KEY.load(Ordering::Acquire) {
+                run_action(hwnd, QuickAction::Mute);
             } else if id == HOTKEY_LENS_ID {
                 trigger_dive_lens_point(hwnd);
             }
@@ -400,20 +483,20 @@ unsafe extern "system" fn notch_wnd_proc(
                 toggle_mic(hwnd);
             } else if ev == WM_RBUTTONUP {
                 if let Some(command) = pick_tray_command(hwnd) {
-                    if let Some(st) = state_slot().lock().as_ref() {
-                        command.signal(&st.shared.open_companion, &st.shared.quit);
-                    }
+                    run_action(hwnd, command);
                 }
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if controls::move_drag(hwnd) { return LRESULT(0); }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let changed = {
                 let mut guard = state_slot().lock();
                 if let Some(st) = guard.as_mut() {
-                    if !st.tracking_mouse {
+                    let entered = !st.tracking_mouse;
+                    if entered {
                         let mut tme = TRACKMOUSEEVENT {
                             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -431,7 +514,7 @@ unsafe extern "system" fn notch_wnd_proc(
                     let inside = inside_notch(st, x, y);
                     drag_preview(hwnd, st, inside);
                     update_hover(st, x, y);
-                    prev_row != st.hovered_row
+                    entered || prev_row != st.hovered_row
                         || prev_stop != st.hovered_stop
                         || prev_hide != st.hovered_hide
                 } else {
@@ -447,8 +530,8 @@ unsafe extern "system" fn notch_wnd_proc(
             let changed = {
                 let mut guard = state_slot().lock();
                 if let Some(st) = guard.as_mut() {
+                    let had = st.tracking_mouse || st.hovered_row.is_some() || st.hovered_stop || st.hovered_hide;
                     st.tracking_mouse = false;
-                    let had = st.hovered_row.is_some() || st.hovered_stop || st.hovered_hide;
                     st.hovered_row = None;
                     st.hovered_stop = false;
                     st.hovered_hide = false;
@@ -465,11 +548,20 @@ unsafe extern "system" fn notch_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if unsafe { GetAsyncKeyState(0x12) } < 0 && controls::begin_drag(hwnd) {
+                return LRESULT(0);
+            }
+            let action = state_slot().lock().as_ref().and_then(|st| controls::control_hit(st, x, y));
+            if let Some(action) = action {
+                run_action(hwnd, action);
+                return LRESULT(0);
+            }
             unsafe { let _ = SetCapture(hwnd); }
             notch_button(hwnd, ButtonPhase::Down, x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if controls::finish_drag(hwnd, true) { return LRESULT(0); }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             notch_button(hwnd, ButtonPhase::Up, x, y);
@@ -479,6 +571,7 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if controls::finish_drag(hwnd, false) { return LRESULT(0); }
             notch_button(hwnd, ButtonPhase::Cancel, 0, 0);
             unsafe {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -511,6 +604,8 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WAKE => {
             if let Some(st) = state_slot().lock().as_mut() {
+                controls::sync_position(st);
+                update_display(st, &pointer_display());
                 st.last_tick = Instant::now();
                 ensure_timer(hwnd, st, true);
             }
@@ -628,7 +723,7 @@ fn is_cursor_over_interactive(hwnd: HWND) -> bool {
             return false;
         }
     }
-    hit_test_expanded(st, pt.x, pt.y) != NotchHit::None
+    controls::control_hit(st, pt.x, pt.y).is_some() || hit_test_expanded(st, pt.x, pt.y) != NotchHit::None
 }
 
 static PREVIOUS_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -713,17 +808,20 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
         let old = SelectObject(mem_dc, hbmp);
         let mut dst_pt = POINT { x: screen_x, y: screen_y };
         // Use the chosen display's work area, including taskbars and negative origins.
-        if bottom || lift > 0. {
+        if controls::position().is_some() || bottom || lift > 0. {
             use windows::Win32::Graphics::Gdi::{
                 GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             };
-            let monitor = MonitorFromPoint(POINT { x: screen_x + w / 2, y: screen_y }, MONITOR_DEFAULTTONEAREST);
+            let (x, y) = controls::position().unwrap_or((screen_x + w / 2, screen_y));
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                if bottom {
+                if let Some(anchor) = controls::position() {
+                    (dst_pt.x, dst_pt.y) = controls::clamp_panel(anchor, info.rcWork, w, h);
+                } else if bottom {
                     dst_pt.y = bottom_y(info.rcWork.top, info.rcWork.bottom, h, screen_y - info.rcMonitor.top);
                 } else {
                     dst_pt.y += ((info.rcWork.top - info.rcMonitor.top) as f32 * lift).round() as i32;
@@ -808,8 +906,16 @@ pub fn registered() -> bool {
 }
 
 pub fn rebind(previous: &str, requested: &str) -> Result<()> {
+    bind_key(previous, requested, REBIND, registered())
+}
+
+pub fn rebind_mute(previous: &str, requested: &str) -> Result<()> {
+    bind_key(previous, requested, REBIND_MUTE, MUTE_KEY.load(Ordering::Acquire) != 0)
+}
+
+fn bind_key(previous: &str, requested: &str, message: u32, bound: bool) -> Result<()> {
     let (mods, key) = parse_hotkey(requested)?;
-    if registered() && parse_hotkey(previous).ok() == Some((mods, key)) {
+    if bound && parse_hotkey(previous).ok() == Some((mods, key)) {
         return Ok(());
     }
     let raw = NOTCH_HWND.load(Ordering::Acquire);
@@ -817,7 +923,7 @@ pub fn rebind(previous: &str, requested: &str) -> Result<()> {
     let result = unsafe {
         windows::Win32::UI::WindowsAndMessaging::SendMessageW(
             HWND(raw as *mut _),
-            REBIND,
+            message,
             WPARAM(mods.0 as usize),
             LPARAM(key as isize),
         )

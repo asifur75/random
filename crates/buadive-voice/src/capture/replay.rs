@@ -36,7 +36,7 @@ fn audio(phrase: &str) -> Result<Vec<f32>> {
 #[ignore = "Requires installed local STT and BUADIVE_PIPER_TEST_DIR. No mic, speakers or network."]
 fn spoken_controls_loopback() -> Result<()> {
     let cfg = VoiceConfig::default();
-    let mut stt = TranscribeEngine::load_for_voice(&cfg)?;
+    let mut stt = Recognizer::load_for_voice(&cfg)?;
     let mut vad =
         VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), cfg.vad_silence_ms, 32);
     for (phrase, playback, silence, wake, dismiss, task) in [
@@ -78,10 +78,12 @@ fn spoken_controls_loopback() -> Result<()> {
         if playback {
             feedback.begin_utterance("Example answer.", 2000);
         }
-        stt.reset();
+        stt.stream().reset();
         vad.reset();
         run_continuous_listening(
             &mut stt,
+            &MicGate::default().permit(),
+            crate::steerer::next_session(),
             &mut IncrementalWordSteerer::new(3),
             &mut vad,
             &hub,

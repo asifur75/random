@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: custom-windows-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -30,3 +30,70 @@ jobs:
           cache-on-failure: "true"
       - name: Test Rust workspace
         run: cargo test --locked --workspace
+      - name: Verify the Bengali download, cache, Silero and streaming decoder
+        shell: pwsh
+        env:
+          BUADIVE_TINY_DIR: ${{ runner.temp }}\voice-0.6\tinyasr
+        run: |
+          cargo test --locked -p buadive-app --bin buadive verify_tiny_download -- --ignored --nocapture
+          if ($LASTEXITCODE) { throw 'Bengali download check failed' }
+          cargo test --locked -p buadive-voice load_real_bengali_pack -- --ignored --nocapture
+      - name: Build release workspace
+        run: cargo build --locked --release --workspace
+      - name: Package Windows installer and portable app
+        shell: pwsh
+        run: |
+          ./scripts/package.ps1
+          if ($LASTEXITCODE) { throw 'Installer build failed' }
+          New-Item -ItemType Directory -Path dist,portable | Out-Null
+          Copy-Item target/release/buadive.exe,target/release/BUA-Dive-Setup.exe dist/
+          Copy-Item dist/buadive.exe,LICENSE,TinyASR-LICENSE.txt,WINDOWS-CUSTOM.md portable/
+          foreach ($exe in @('buadive.exe','BUA-Dive-Setup.exe')) {
+            & "./dist/$exe" --version
+            if ($LASTEXITCODE) { throw "$exe smoke test failed" }
+          }
+          Compress-Archive -Path portable/* -DestinationPath dist/BUA-Dive-Portable-x64.zip
+          Get-FileHash dist/* -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: dist/*
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          target_commitish: ${{ github.sha }}
+          tag_name: windows-${{ github.run_number }}-${{ github.run_attempt }}
+          name: BUA Dive Custom for Windows x64 (build ${{ github.run_number }}.${{ github.run_attempt }})
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          body: |
+            Choose **BUA-Dive-Setup.exe** for a per-user install or **buadive.exe** to run directly.
+            The portable ZIP includes the executable, notes and licenses. These custom builds are unsigned.
+
+            Select **Settings → Voice → TinyASR Bengali (~35 MB, Fast CPU)** once while online.
+            Speech recognition then runs locally. Your configured provider still receives transcripts.
+
+            * Alt+Shift+Space toggles voice.
+            * Ctrl+Shift+M mutes or unmutes the microphone. Change it in Settings → Controls.
+            * Ctrl+Shift+H hides or shows the notch. Hold Alt and drag to move it.
+          files: |
+            dist/buadive.exe
+            dist/BUA-Dive-Setup.exe
+            dist/BUA-Dive-Portable-x64.zip
+            dist/SHA256SUMS.txt

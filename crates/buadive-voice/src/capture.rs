@@ -2,7 +2,7 @@
 mod replay;
 
 use crate::corrector::ContextSpeechCorrector;
-use crate::ffi::TranscribeEngine;
+use crate::recognizer::Recognizer;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
@@ -14,7 +14,7 @@ use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,39 @@ pub struct VoiceUiState {
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
+}
+
+// Odd generations mean mute. A quick mute/unmute pair still invalidates all
+// queued audio and any decoder running on the old generation.
+#[derive(Clone, Default)]
+struct MicGate(Arc<AtomicU64>);
+
+impl MicGate {
+    fn muted(&self) -> bool { self.0.load(Ordering::Acquire) & 1 != 0 }
+    fn toggle(&self) -> bool { self.0.fetch_add(1, Ordering::AcqRel) & 1 == 0 }
+    fn permit(&self) -> MicPermit {
+        MicPermit(self.clone(), self.0.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Clone)]
+struct MicPermit(MicGate, u64);
+
+impl MicPermit {
+    fn valid(&self) -> bool {
+        self.1 & 1 == 0 && self.0.0.load(Ordering::Acquire) == self.1
+    }
+}
+
+#[test]
+fn muting_revokes_queued_audio_even_after_a_fast_unmute() {
+    let gate = MicGate::default();
+    let old = gate.permit();
+    assert!(old.valid());
+    assert!(gate.toggle());
+    assert!(!old.valid() && !gate.permit().valid());
+    assert!(!gate.toggle());
+    assert!(!old.valid() && gate.permit().valid());
 }
 
 enum VoiceCmd {
@@ -122,6 +155,7 @@ pub struct VoiceEngine {
     tx: mpsc::Sender<VoiceCmd>,
     ui_state: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    gate: MicGate,
     confirm_intercept: Arc<AtomicBool>,
     confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
@@ -142,6 +176,8 @@ impl VoiceEngine {
         let speech_guard = SpeechFeedbackGuard::new(cfg.feedback_mode);
 
         let ui_bg = Arc::clone(&ui_state);
+        let gate = MicGate::default();
+        let gate_bg = gate.clone();
         let flag_bg = Arc::clone(&listening_flag);
         let confirm_flag_bg = Arc::clone(&confirm_intercept);
         let confirm_text_bg = Arc::clone(&confirm_transcript);
@@ -156,6 +192,7 @@ impl VoiceEngine {
                     rx,
                     ui_bg,
                     flag_bg,
+                    gate_bg,
                     confirm_flag_bg,
                     confirm_text_bg,
                     corr_bg,
@@ -168,6 +205,7 @@ impl VoiceEngine {
             tx,
             ui_state,
             listening_flag,
+            gate,
             confirm_intercept,
             confirm_transcript,
             corrector,
@@ -206,7 +244,7 @@ impl VoiceEngine {
     /// Capture one local sample without routing it as a desktop command.
     pub fn enroll_speaker(&self) {
         let mut state = self.ui_state.write();
-        if !state.ready || self.is_listening() || self.confirm_intercept.load(Ordering::SeqCst) {
+        if self.manual_muted() || !state.ready || self.is_listening() || self.confirm_intercept.load(Ordering::SeqCst) {
             return;
         }
         state.enrollment_started = Some(Instant::now());
@@ -251,8 +289,39 @@ impl VoiceEngine {
         self.listening_flag.load(Ordering::SeqCst)
     }
 
+    pub fn manual_muted(&self) -> bool {
+        self.gate.muted()
+    }
+
+    pub fn toggle_manual_mute(&self) -> bool {
+        let muted = self.gate.toggle();
+        if muted {
+            let mut state = self.ui_state.write();
+            state.monitoring = false;
+            state.last_voice_frame = None;
+            state.partial_transcript.clear();
+            state.rms_level = 0.;
+            state.waveform.fill(0.);
+            if state.enrollment_started.take().is_some() {
+                state.enrollment_result = Some("Recording canceled by mute.".into());
+                self.stop_listening();
+            }
+        }
+        // Wake an idle worker too, without changing its listening intent.
+        let _ = self.tx.send(VoiceCmd::MonitorFeedback);
+        muted
+    }
+
     pub fn ui_state(&self) -> VoiceUiState {
-        self.ui_state.read().clone()
+        let mut state = self.ui_state.read().clone();
+        if self.manual_muted() {
+            state.listening = false;
+            state.monitoring = false;
+            state.partial_transcript.clear();
+            state.waveform.fill(0.);
+            state.rms_level = 0.;
+        }
+        state
     }
 
     pub fn shutdown(&self) {
@@ -269,6 +338,7 @@ fn run_voice_worker(
     cmd_rx: mpsc::Receiver<VoiceCmd>,
     ui: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    gate: MicGate,
     confirm_intercept: Arc<AtomicBool>,
     confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
@@ -286,6 +356,7 @@ fn run_voice_worker(
             &cmd_rx,
             &ui,
             &listening_flag,
+            &gate,
             &confirm_intercept,
             &confirm_transcript,
             &corrector,
@@ -306,6 +377,7 @@ fn run_with_config(
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     ui: &Arc<RwLock<VoiceUiState>>,
     listening_flag: &Arc<AtomicBool>,
+    gate: &MicGate,
     confirm_intercept: &Arc<AtomicBool>,
     confirm_transcript: &Arc<RwLock<String>>,
     corrector: &ContextSpeechCorrector,
@@ -319,13 +391,13 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let mut engine: Option<TranscribeEngine> = None;
+    let mut engine: Option<Recognizer> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
     if cfg.enabled {
-        match TranscribeEngine::load_for_voice(cfg) {
+        match Recognizer::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                let label = eng.label();
                 tracing::info!("Local STT ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
@@ -354,11 +426,7 @@ fn run_with_config(
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
-        Path::new(&cfg.vad_model_path),
-        cfg.vad_silence_ms.clamp(380, 1100),
-        32,
-    ));
+    let mut vad: Option<VadEngine> = Some(VadEngine::for_voice(cfg));
 
     let mut selected_device: Option<String> = cfg.input_device.clone();
     let mut idle_since = Instant::now();
@@ -377,10 +445,12 @@ fn run_with_config(
         listening_flag.store(true, Ordering::SeqCst);
     }
 
+    let mut resumed_session = None;
     loop {
+        let permit = gate.permit();
         let monitoring = cfg.enabled && (engine.is_some() || unloaded_for_idle)
             && (cfg.wake_on_hey_dive || speech_guard.is_speaking());
-        if listening_flag.load(Ordering::SeqCst) || monitoring {
+        if permit.valid() && (listening_flag.load(Ordering::SeqCst) || monitoring) {
             // If the STT model was unloaded during idle standby, reload it seamlessly on demand!
             if engine.is_none() && unloaded_for_idle && cfg.enabled {
                 {
@@ -389,17 +459,13 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match TranscribeEngine::load_for_voice(cfg) {
+                match Recognizer::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label = eng.label();
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
-                        vad = Some(VadEngine::load_or_fallback(
-                            Path::new(&cfg.vad_model_path),
-                            cfg.vad_silence_ms.clamp(380, 1100),
-                            32,
-                        ));
+                        vad = Some(VadEngine::for_voice(cfg));
                         unloaded_for_idle = false;
                         let mut st = ui.write();
                         st.ready = true;
@@ -426,11 +492,7 @@ fn run_with_config(
                 continue;
             };
             let vad_ref = vad.get_or_insert_with(|| {
-                VadEngine::load_or_fallback(
-                    Path::new(&cfg.vad_model_path),
-                    cfg.vad_silence_ms.clamp(380, 1100),
-                    32,
-                )
+                VadEngine::for_voice(cfg)
             });
 
             steerer.reset();
@@ -444,7 +506,9 @@ fn run_with_config(
 
             // Keep native device handles here. The same decoder loop can also run
             // against finite 16 kHz recordings without opening a microphone.
+            let session = resumed_session.take().unwrap_or_else(crate::steerer::next_session);
             let res = (|| {
+                if !permit.valid() { return Ok(ListenExit::Paused); }
                 #[cfg(target_os = "macos")]
                 crate::echo::ask_for_microphone();
                 let device = select_input_device(selected_device.as_deref())?;
@@ -457,9 +521,9 @@ fn run_with_config(
                 #[cfg(target_os = "macos")]
                 tracing::trace!(target: "buadive_echo_probe", voice_processing = quiet.is_some(), mic = %dev_name, "capture opened");
                 #[cfg(target_os = "macos")]
-                let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name, cfg.raw_microphone)?) } else { None };
+                let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name, cfg.raw_microphone, permit.clone())?) } else { None };
                 #[cfg(not(target_os = "macos"))]
-                let plain = Some(start_plain_mic(&device, &dev_name, cfg.raw_microphone)?);
+                let plain = Some(start_plain_mic(&device, &dev_name, cfg.raw_microphone, permit.clone())?);
                 let pcm_rx = plain.as_ref().map(|(_, rx)| rx);
                 #[cfg(target_os = "macos")]
                 let pcm_rx = quiet.as_ref().map(|mic| mic.audio()).or(pcm_rx);
@@ -472,6 +536,8 @@ fn run_with_config(
                 }
                 run_continuous_listening(
                     stt,
+                    &permit,
+                    session,
                     &mut steerer,
                     vad_ref,
                     &hub,
@@ -495,7 +561,7 @@ fn run_with_config(
             })();
 
             ui.write().monitoring = false;
-            stt.reset();
+            stt.stream().reset();
             idle_since = Instant::now();
             match res {
                 Ok(ListenExit::Reload(cfg)) => return Some(cfg),
@@ -505,6 +571,17 @@ fn run_with_config(
                     st.rms_level = 0.0;
                     st.waveform = [0.0; 16];
                     break;
+                }
+                Ok(ListenExit::Paused) => {
+                    // Only release the input device. Keep the models, task and
+                    // session id while dropping pre-roll and unfinished speech.
+                    resumed_session = Some(session);
+                    let mut st = ui.write();
+                    st.listening = false;
+                    st.partial_transcript.clear();
+                    st.last_voice_frame = None;
+                    st.rms_level = 0.;
+                    st.waveform.fill(0.);
                 }
                 Ok(ListenExit::SwitchDevice) => {
                     // Immediately re-enter the loop with the newly selected microphone!
@@ -545,7 +622,7 @@ fn run_with_config(
 
         // Idle / muted: block on commands with 0% CPU usage; if `idle_unload_secs > 0` and
         // the STT model is still loaded in RAM, wake once when the timeout expires to free it!
-        let cmd_res = if cfg.idle_unload_secs > 0 && engine.is_some() {
+        let cmd_res = if cfg.idle_unload_secs > 0 && engine.is_some() && resumed_session.is_none() {
             let limit = Duration::from_secs(cfg.idle_unload_secs);
             let remaining = limit.saturating_sub(idle_since.elapsed());
             if remaining.is_zero() {
@@ -593,6 +670,7 @@ fn run_with_config(
                 selected_device = dev;
             }
             Ok(VoiceCmd::StopListening | VoiceCmd::FinishListening) => {
+                resumed_session = None;
                 #[cfg(target_os = "linux")]
                 { *user_activated = false; }
                 idle_since = Instant::now();
@@ -619,6 +697,7 @@ fn prepare_quiet_mic(mic: &mut Option<crate::echo::QuietMic>, name: &str) {
 }
 
 enum ListenExit {
+    Paused,
     Reload(VoiceConfig),
     Muted,
     SwitchDevice,
@@ -640,6 +719,7 @@ fn build_resampled_input_stream(
     stream_cfg: &cpal::StreamConfig,
     sample_fmt: cpal::SampleFormat,
     pcm_tx: mpsc::SyncSender<Vec<f32>>,
+    permit: MicPermit,
 ) -> Result<cpal::Stream> {
     let src_rate = stream_cfg.sample_rate.0;
     let channels = stream_cfg.channels as usize;
@@ -651,6 +731,7 @@ fn build_resampled_input_stream(
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[f32], _| {
+                    if !permit.valid() { return; }
                     let mono16 = resampler.push_interleaved(data);
                     if !mono16.is_empty() {
                         let _ = pcm_tx.try_send(mono16);
@@ -665,6 +746,7 @@ fn build_resampled_input_stream(
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[i16], _| {
+                    if !permit.valid() { return; }
                     let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
                     let mono16 = resampler.push_interleaved(&f32s);
                     if !mono16.is_empty() {
@@ -680,6 +762,7 @@ fn build_resampled_input_stream(
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[u16], _| {
+                    if !permit.valid() { return; }
                     let f32s: Vec<f32> = data
                         .iter()
                         .map(|&s| (s as f32 - 32768.0) / 32768.0)
@@ -707,11 +790,12 @@ enum OpenMic {
 
 /// Starts the microphone without the driver's effects.
 #[cfg(windows)]
-fn start_raw_mic(dev_name: &str) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+fn start_raw_mic(dev_name: &str, permit: MicPermit) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
     let mic = crate::raw_mic::RawMic::open(dev_name, move |rate, channels| {
         let mut resampler = Resampler16k::new(rate, channels);
         move |data: &[f32]| {
+            if !permit.valid() { return; }
             let mono16 = resampler.push_interleaved(data);
             if !mono16.is_empty() {
                 let _ = pcm_tx.try_send(mono16);
@@ -727,10 +811,10 @@ fn start_raw_mic(dev_name: &str) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> 
 
 /// Starts the microphone as it is, with whatever it hears.
 #[cfg_attr(not(windows), allow(unused_variables))]
-fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool, permit: MicPermit) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
     #[cfg(windows)]
     if raw {
-        match start_raw_mic(dev_name) {
+        match start_raw_mic(dev_name, permit.clone()) {
             Ok(mic) => return Ok(mic),
             Err(e) => tracing::warn!("Using the microphone with the driver's effects: {e:#}"),
         }
@@ -749,7 +833,7 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
     // Audio arrives in chunks of about 10 ms and is dropped once this is full. Qwen3 can take seconds
     // to decode a long window on a slow CPU, so keep about 10 s.
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
-    let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx)?;
+    let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx, permit)?;
     stream.play()?;
     Ok((OpenMic::Shared { _stream: stream }, pcm_rx))
 }
@@ -757,7 +841,9 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
-    stt: &mut TranscribeEngine,
+    stt: &mut Recognizer,
+    permit: &MicPermit,
+    session: u64,
     steerer: &mut IncrementalWordSteerer,
     vad: &mut VadEngine,
     hub: &SteeringHub,
@@ -789,7 +875,6 @@ fn run_continuous_listening(
     let mut ring = AudioRingBuffer::new(48);
     let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
     let session_clock = Instant::now();
-    let session = crate::steerer::next_session();
     let mut utterance = session;
     let mut utterance_onset_ms: Option<u64> = None;
     let mut last_voiced_ms: Option<u64> = None;
@@ -805,6 +890,7 @@ fn run_continuous_listening(
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
+    let mut stt = stt.stream();
     let fuzzy_names = stt.allows_fuzzy_names();
     let mut missed = 0;
     #[cfg(target_os = "macos")]
@@ -813,6 +899,7 @@ fn run_continuous_listening(
     let mut standby = !listening_flag.load(Ordering::SeqCst);
     let mut playback = false;
     loop {
+        if !permit.valid() { return Ok(ListenExit::Paused); }
         let mut finish = false;
         let enrollment = ui.read().enrollment_started;
         if enrollment.is_some_and(|start| start.elapsed() > Duration::from_secs(15)) {
@@ -895,6 +982,7 @@ fn run_continuous_listening(
 
         acc.extend_from_slice(&chunk);
         while acc.len() >= 512 {
+            if !permit.valid() { return Ok(ListenExit::Paused); }
             let frame: Vec<f32> = acc.drain(..512).collect();
             session_samples_16k = session_samples_16k.saturating_add(512);
             let (voiced, rms, _prob, ended) = vad.process(&frame);
@@ -915,6 +1003,7 @@ fn run_continuous_listening(
             if !stream_active {
                 if voiced {
                     playback = suppress_playback(standby);
+                    if !permit.valid() { return Ok(ListenExit::Paused); }
                     stt.begin_stream()?;
                     stream_active = true;
                     utterance = crate::steerer::next_session();
@@ -939,6 +1028,7 @@ fn run_continuous_listening(
                         if utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
                         }
+                        if !permit.valid() { return Ok(ListenExit::Paused); }
                         let _ = stt.feed_voiced(&lead, true);
                         // Current frame was included in `lead`, skip feeding it twice!
                         speech_frames += 1;
@@ -964,7 +1054,9 @@ fn run_continuous_listening(
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
             playback |= suppress_playback(standby);
+            if !permit.valid() { return Ok(ListenExit::Paused); }
             if let Ok(text) = stt.feed_voiced(&frame, voiced) {
+                if !permit.valid() { return Ok(ListenExit::Paused); }
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
                 let trimmed = text.trim();
@@ -1152,7 +1244,9 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if (finish && acc.len() < 512) || vad_done || max_len {
+                if !permit.valid() { return Ok(ListenExit::Paused); }
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                if !permit.valid() { return Ok(ListenExit::Paused); }
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {
@@ -1797,7 +1891,7 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
     let (stream_cfg, sample_fmt) = open_default_input_config(&device)?;
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(256);
-    let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx)?;
+    let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx, MicGate::default().permit())?;
     stream.play()?;
 
     let mut vad = VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);

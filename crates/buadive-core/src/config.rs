@@ -178,6 +178,10 @@ impl ReasoningEffort {
     }
 }
 
+fn default_mute_hotkey() -> String {
+    "Ctrl+Shift+M".to_owned()
+}
+
 fn default_lens_hotkey() -> String {
     "Alt+Shift+L".to_string()
 }
@@ -186,6 +190,8 @@ fn default_lens_hotkey() -> String {
 pub struct HotkeyConfig {
     /// Default: "Alt+Shift+Space" (non-conflicting with Handy's Alt+Space & Ctrl+Shift+Space)
     pub toggle_notch: String,
+    #[serde(default = "default_mute_hotkey")]
+    pub mute_mic: String,
     /// On Windows and macOS, finish the utterance when the shortcut is released.
     #[serde(default)]
     pub hold_to_talk: bool,
@@ -203,6 +209,7 @@ impl Default for HotkeyConfig {
             toggle_notch: "Alt+Shift+Space".to_string(),
             emergency_stop: "Escape".to_string(),
             dive_lens: default_lens_hotkey(),
+            mute_mic: default_mute_hotkey(),
         }
     }
 }
@@ -448,13 +455,14 @@ pub enum SpeechModel {
     Qwen3Asr,
     WhisperUrdu,
     WhisperBengali,
+    TinyAsrBengali,
     WhisperTurkish,
     IndicFlexBengali,
     ParakeetUltra,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -463,12 +471,13 @@ impl SpeechModel {
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::WhisperBengali,
+        Self::TinyAsrBengali,
         Self::WhisperTurkish,
         Self::IndicFlexBengali,
         Self::ParakeetUltra,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 10] = [
+    pub const PRIMARY: [Self; 11] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -476,6 +485,7 @@ impl SpeechModel {
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::WhisperBengali,
+        Self::TinyAsrBengali,
         Self::WhisperTurkish,
         Self::IndicFlexBengali,
         Self::ParakeetUltra,
@@ -489,7 +499,9 @@ impl SpeechModel {
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-        if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
+        if name.eq_ignore_ascii_case(Self::TinyAsrBengali.file_name()) {
+            Self::TinyAsrBengali
+        } else if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
             Self::WhisperUrdu
         } else if name.eq_ignore_ascii_case(Self::IndicFlexBengali.file_name()) {
             Self::IndicFlexBengali
@@ -526,6 +538,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::WhisperUrdu => "Whisper Small",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex",
+            Self::TinyAsrBengali => "TinyASR Bengali",
             Self::WhisperBengali | Self::WhisperTurkish => "Whisper Medium",
             Self::ParakeetUltra => "Parakeet Ultra",
         }
@@ -538,7 +551,7 @@ impl SpeechModel {
             Self::GigaAm => "Russian + English",
             Self::Qwen3Asr => "Chinese, Indonesian + English",
             Self::WhisperUrdu => "Urdu",
-            Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
+            Self::TinyAsrBengali | Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
             Self::WhisperTurkish => "Turkish",
             Self::ParakeetUltra => "Romanian + 24 languages",
         }
@@ -554,6 +567,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3-ASR (Chinese, Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex Q8 (Bengali)",
+            Self::TinyAsrBengali => "TinyASR Bengali (~35 MB, Fast CPU)",
             Self::WhisperBengali => "Whisper Medium (Bengali)",
             Self::WhisperTurkish => "Whisper Medium (Türkçe)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
@@ -570,6 +584,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3 (ZH+ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
             Self::IndicFlexBengali => "Bengali (Indic Q8)",
+            Self::TinyAsrBengali => "Bengali (TinyASR)",
             Self::WhisperBengali => "Bengali (BD)",
             Self::WhisperTurkish => "Türkçe (TR)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
@@ -579,6 +594,7 @@ impl SpeechModel {
     pub fn quant_label(self) -> &'static str {
         match self {
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
+            Self::TinyAsrBengali => "INT4",
             Self::WhisperUrdu | Self::WhisperBengali => "Q5_K_M",
             Self::Cohere2Q6 => "Q6_K",
             Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::Moonshine | Self::GigaAm => "Q8_0",
@@ -596,6 +612,7 @@ impl SpeechModel {
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
             Self::IndicFlexBengali => "indic-transcribe-flex-Q8_0.gguf",
             Self::WhisperTurkish => "whisper-medium-Q8_0.gguf",
+            Self::TinyAsrBengali => "bn.tzf.gz",
             Self::WhisperBengali => "bengali-whisper-medium-Q5_K_M.gguf",
             Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
         }
@@ -603,6 +620,12 @@ impl SpeechModel {
 
     pub fn installed_path(self) -> Option<String> {
         match self {
+            Self::TinyAsrBengali => {
+                let root = crate::paths::local_data_root()?.join("BUADive-Computer/voice-0.6/tinyasr");
+                let path = root.join(self.file_name());
+                (path.is_file() && root.join("silero_vad.onnx.gz").is_file())
+                    .then(|| path.to_string_lossy().into_owned())
+            }
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
             Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::ParakeetUltra => {
@@ -816,6 +839,10 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
+    /// Physical desktop coordinates of the Windows panel's top center.
+    /// None restores automatic placement on the pointer's display.
+    #[serde(default)]
+    pub notch_position: Option<(i32, i32)>,
     #[serde(default)]
     pub speech_only_notch: bool,
     /// Send partial drafts only with explicit opt-in.
@@ -897,6 +924,7 @@ impl Default for AppConfig {
             floating_notch: false,
             bottom_notch: false,
             hide_notch: false,
+            notch_position: None,
             speech_only_notch: false,
             live_word_steer: false,
             pointer_context: true,
@@ -1322,6 +1350,8 @@ mod tests {
         assert!(!cfg.hotkeys.hold_to_talk);
         assert_eq!(cfg.hotkeys.toggle_notch, "Alt+Shift+Space");
         assert_eq!(cfg.hotkeys.dive_lens, "Alt+Shift+L");
+        assert_eq!(cfg.hotkeys.mute_mic, "Ctrl+Shift+M");
+        assert_eq!(cfg.notch_position, None);
         assert_eq!(cfg.voice.steer_word_stride, 3);
         assert!(cfg.voice.contextual_correction);
         assert!(!cfg.voice.speaker_filter_enabled);
@@ -1389,6 +1419,10 @@ mod tests {
         assert!(fields.remove("bottom_notch").is_some());
         assert!(fields.remove("floating_notch").is_some());
         assert!(fields.remove("hide_notch").is_some());
+        fields.remove("notch_position");
+        if let Some(keys) = fields.get_mut("hotkeys").and_then(|v| v.as_object_mut()) {
+            keys.remove("mute_mic");
+        }
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
@@ -1403,12 +1437,18 @@ mod tests {
 
         cfg.bottom_notch = true;
         cfg.floating_notch = true;
+        assert_eq!(cfg.hotkeys.mute_mic, "Ctrl+Shift+M");
+        assert_eq!(cfg.notch_position, None);
+        cfg.notch_position = Some((-810, -252));
+        cfg.hotkeys.mute_mic = "Ctrl+Alt+Z".into();
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(cfg.floating_notch);
         assert!(cfg.bottom_notch);
         assert!(cfg.hide_notch);
+        assert_eq!(cfg.notch_position, Some((-810, -252)));
+        assert_eq!(cfg.hotkeys.mute_mic, "Ctrl+Alt+Z");
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }
 

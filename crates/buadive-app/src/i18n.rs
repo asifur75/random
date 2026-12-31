@@ -82,7 +82,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
             "Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat. Bengali, native script."
         }
         SpeechModel::WhisperTurkish => "Turkish (Türkçe), runs locally",
-        SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
+        SpeechModel::TinyAsrBengali | SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
     };

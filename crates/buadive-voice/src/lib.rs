@@ -7,6 +7,7 @@ mod echo;
 pub mod ffi;
 #[cfg(windows)]
 pub mod raw_mic;
+pub mod recognizer;
 pub mod resampler;
 pub mod ring;
 pub mod silero;

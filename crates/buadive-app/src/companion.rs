@@ -256,6 +256,7 @@ pub struct CompanionState {
     custom_test_edit: TextEdit,
     model_edit: TextEdit,
     hotkey_edit: TextEdit,
+    mute_hotkey_edit: TextEdit,
     mic_recorder: rune_kit::ShortcutRecorderState,
     openai_key_edit: TextEdit,
     openai_url_edit: TextEdit,
@@ -348,6 +349,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
+            mute_hotkey_edit: TextEdit::new(&cfg.hotkeys.mute_mic),
             mic_recorder: rune_kit::ShortcutRecorderState::new(cfg.hotkeys.toggle_notch.parse().ok()),
             openai_key_edit: TextEdit::new(&cfg.api().openai_api_key),
             openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
@@ -506,6 +508,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
+            mute_hotkey_edit: TextEdit::new(&cfg.hotkeys.mute_mic),
             mic_recorder: rune_kit::ShortcutRecorderState::new(cfg.hotkeys.toggle_notch.parse().ok()),
             openai_key_edit: TextEdit::new(""),
             openai_url_edit: TextEdit::new(""),
@@ -896,6 +899,12 @@ impl CompanionState {
         if self.installing.is_some() || model == self.speech_model { return; }
         self.speech_model = model;
         self.setup_error = None;
+        if model == SpeechModel::TinyAsrBengali {
+            // Even cached packs go through asynchronous verification and repair.
+            self.speech_installed = false;
+            self.install_voice();
+            return;
+        }
         let path = model.installed_path();
         self.speech_installed = path.is_some();
         if let Some(path) = path {
@@ -932,7 +941,7 @@ impl CompanionState {
         self.installing = Some(0);
         self.setup_error = None;
         deps.runtime.spawn(async move {
-            let result = if runtime_ready {
+            let result = if runtime_ready || model == SpeechModel::TinyAsrBengali {
                 let p = crate::install::download_model(model, |percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
                 }).await;
@@ -1165,6 +1174,31 @@ impl CompanionState {
         }
     }
 
+    fn apply_mute_hotkey(&mut self) {
+        let key = self.mute_hotkey_edit.text.trim().to_owned();
+        #[cfg(windows)]
+        if self.deps.is_some()
+            && let Err(error) = crate::notch::rebind_mute(&self.cfg_snapshot.hotkeys.mute_mic, &key)
+        {
+            self.toast = Some(error.to_string());
+            self.mute_hotkey_edit = TextEdit::new(&self.cfg_snapshot.hotkeys.mute_mic);
+            return;
+        }
+        self.cfg_snapshot.hotkeys.mute_mic = key.clone();
+        self.commit_config(true);
+        if self.toast.is_none() {
+            self.toast = Some(i18n::shortcut_updated(self.lang(), &key));
+        }
+    }
+
+    fn reset_notch_position(&mut self) {
+        if let Some(deps) = &self.deps {
+            deps.config.write().notch_position = None;
+        }
+        self.cfg_snapshot.notch_position = None;
+        self.commit_config(true);
+    }
+
     fn apply_typed_hotkey(&mut self) {
         let typed = self.hotkey_edit.text.trim()
             .replace('⌘', "Cmd+").replace('⌥', "Alt+")
@@ -1389,7 +1423,12 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
+            {
+                let mut live = deps.config.write();
+                // A drag is saved by the notch thread and can precede this UI refresh.
+                self.cfg_snapshot.notch_position = live.notch_position;
+                *live = self.cfg_snapshot.clone();
+            }
             crate::notch::wake();
         }
         // Headless previews exercise real switches without a live profile.

@@ -49,6 +49,7 @@ const RUNTIME: [PinnedFile; 3] = [
 
 fn model_file(model: SpeechModel) -> PinnedFile {
     match model {
+        SpeechModel::TinyAsrBengali => buadive_voice::recognizer::BENGALI,
         SpeechModel::Cohere2Nano => (
             model.file_name(),
             "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
@@ -622,6 +623,9 @@ pub async fn download_ultra_fast_packs(progress: impl FnMut(u8) + Send) -> Resul
 
 /// Download size in MiB, with or without the speech runtime.
 pub fn download_mb(model: SpeechModel, runtime_ready: bool) -> u64 {
+    if model == SpeechModel::TinyAsrBengali {
+        return (model_file(model).2 + buadive_voice::recognizer::SILERO.2) >> 20;
+    }
     let runtime = if runtime_ready { 0 } else { RUNTIME.iter().map(|f| f.2).sum() };
     (model_file(model).2 + runtime) >> 20
 }
@@ -643,6 +647,10 @@ pub fn models_folder() -> Result<PathBuf> {
 
 pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
     cfg.enabled = true;
+    if model == SpeechModel::TinyAsrBengali {
+        cfg.stt_model_path = dir.join("tinyasr").join(model.file_name()).to_string_lossy().into_owned();
+        return;
+    }
     cfg.transcribe_dll_path = dir.join(TRANSCRIBE_LIB).to_string_lossy().into_owned();
     cfg.stt_model_path = dir.join(model.file_name()).to_string_lossy().into_owned();
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
@@ -654,6 +662,9 @@ pub async fn download_model(
     model: SpeechModel,
     progress: impl FnMut(u8) + Send,
 ) -> Result<PathBuf> {
+    if model == SpeechModel::TinyAsrBengali {
+        return download_tiny(&folder()?, progress).await;
+    }
     let dir = models_folder()?;
     let pinned = model_file(model);
     let dest = dir.join(pinned.0);
@@ -687,11 +698,28 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn download_tiny(root: &Path, progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
+    use buadive_voice::recognizer::{BENGALI, SILERO};
+    let dir = root.join("tinyasr");
+    let client = build_download_client(true)?;
+    // A single bounded stream avoids range incompatibilities with Xet redirects.
+    let files = [SILERO, BENGALI];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        download_pinned_set_with_client(&client, &dir, &files, u64::MAX, progress),
+    ).await.context("TinyASR download timed out. Retry in Voice settings.")??;
+    Ok(dir.join(BENGALI.0))
+}
+
 pub async fn download(
     dir: &Path,
     model: SpeechModel,
     mut progress: impl FnMut(u8) + Send,
 ) -> Result<()> {
+    if model == SpeechModel::TinyAsrBengali {
+        download_tiny(dir, progress).await?;
+        return Ok(());
+    }
     let client = build_download_client(true)?;
     tokio::fs::create_dir_all(dir).await?;
     #[cfg(target_os = "linux")]
@@ -745,6 +773,24 @@ pub async fn download(
 }
 
 #[tokio::test]
+#[ignore = "Downloads the real TinyASR Bengali and Silero packs"]
+async fn verify_tiny_download() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("BUADIVE_TINY_DIR").context("model directory")?);
+    let root = dir.parent().context("voice root")?;
+    let mut pct = 0;
+    let path = download_tiny(root, |value| pct = value).await?;
+    assert_eq!(path, dir.join("bn.tzf.gz"));
+    assert_eq!(pct, 100);
+    let initial = std::fs::metadata(&path)?.modified()?;
+    assert_eq!(path, download_tiny(root, |_| {}).await?);
+    assert_eq!(initial, std::fs::metadata(&path)?.modified()?);
+    let mut cfg = VoiceConfig::default();
+    configure(&mut cfg, root, SpeechModel::TinyAsrBengali);
+    assert_eq!(Path::new(&cfg.stt_model_path), path);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "Downloads the pinned voice pack (333 MB)"]
 async fn verify_voice_pack() -> Result<()> {
     let path = std::env::temp_dir().join(format!("buadive-voice-test-{}", std::process::id()));
@@ -781,7 +827,13 @@ fn every_speech_model_has_a_pinned_download() {
     for model in SpeechModel::ALL {
         let (name, url, size, hash) = model_file(model);
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
-        assert!(size > 100 << 20 && hash.len() == 64);
+        if model == SpeechModel::TinyAsrBengali {
+            assert_eq!(size, 35_834_382);
+            assert_eq!(download_mb(model, false), 36);
+            assert_eq!(hash.len(), 64);
+        } else {
+            assert!(size > 100 << 20 && hash.len() == 64);
+        }
         assert_eq!(SpeechModel::from_path(name), model);
     }
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
